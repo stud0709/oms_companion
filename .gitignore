@@ -1,0 +1,6 @@
+# Local remote-execution credentials, snapshots, and execution records
+/remote-actions/
+/omscompanion/remote-actions/
+
+# Isolated verification builds
+/omscompanion/target-*/

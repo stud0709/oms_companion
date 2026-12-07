@@ -37,7 +37,7 @@
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version>
-                <configuration><includes><include>**/ProtocolInteropTest.java</include><include>**/CompanionProtocolTest.java</include></includes><systemPropertyVariables><oms.fixtures>${project.basedir}/../protocol/test-vectors/fixtures.json</oms.fixtures></systemPropertyVariables></configuration>
+                <configuration><includes><include>**/ProtocolInteropTest.java</include><include>**/CompanionProtocolTest.java</include><include>**/NostrRelayClientTest.java</include><include>**/RemoteExecutionTest.java</include><include>**/RemoteActionServiceTest.java</include><include>**/FileEncryptionCliTest.java</include><include>**/ExecutionOutputTest.java</include></includes><systemPropertyVariables><oms.fixtures>${project.basedir}/../protocol/test-vectors/fixtures.json</oms.fixtures></systemPropertyVariables></configuration>
             </plugin>
 			<plugin>
 				<groupId>org.openjfx</groupId>

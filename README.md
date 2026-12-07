@@ -14,6 +14,7 @@ All guides, setup instructions, and feature references are available in the **[o
 - 📁 **[File Encryption & Decryption](https://github.com/stud0709/oms_companion/wiki/File-Encryption-and-Decryption)** – Hybrid RSA/AES-256 file cryptography and air-gap decryption.
 - 🔄 **[FileSync](https://github.com/stud0709/oms_companion/wiki/FileSync)** – Maintain an encrypted mirror of folders in the cloud.
 - ⚡ **[Nostr Connection](https://github.com/stud0709/oms_companion/wiki/Nostr-Connection)** – Fast, zero-configuration device pairing over decentralized Nostr relays.
+- **[Remote execution](docs/remote-execution.md)** – Arm encrypted scripts and trigger them from OneMoreSecret PIN bindings or its panic procedure. Optionally encrypt each job's execution records with a selected public key and approve decryption in OMS to view them. Capture script output and return encrypted file attachments, including camera images.
 
 ---
 
@@ -30,6 +31,21 @@ start javaw -jar omscompanion.jar
 ```
 
 *omsCompanion* will minimize to your system tray. Double-click the tray icon to process clipboard data, or right-click to access the full menu.
+
+### Command-line file encryption
+
+Encrypt a file using an imported public-key alias, without starting the desktop application:
+
+```cmd
+java -jar omscompanion.jar encrypt --key "My key" "C:\Documents\report.pdf"
+java -jar omscompanion.jar encrypt --key "My key" --output "C:\Backups\report.oms" "C:\Documents\report.pdf"
+```
+
+The first command writes `C:\Documents\report.pdf.oms`. Keys are read from `./public` in the current working directory; specify `--key-dir "C:\path\to\omscompanion\public"` when running elsewhere. The alias accepts either `My key` or its filename `My key.x.509`. The source is retained, and an existing destination is preserved unless `--force` is supplied. The input file and public-key file cannot be overwritten, even with `--force`.
+
+CLI mode streams the file into an encrypted staging file and publishes the output only after encryption succeeds. It uses the current OMS v1 encrypted-file format and does not start the GUI, access the clipboard, connect to Nostr, load remote actions, purge desktop temporary files, or write desktop preferences. It can run alongside the tray application. Success prints the output path; errors go to stderr. Exit codes are **0** for success/help, **1** for encryption or file errors, and **2** for invalid arguments.
+
+Use `java -jar omscompanion.jar --help` for all options. The Windows launcher also forwards arguments: `oms.cmd encrypt --key "My key" "C:\Documents\report.pdf"`. Running without arguments continues to start the desktop application.
 
 ---
 

@@ -9,9 +9,12 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.LongFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -23,12 +26,16 @@ public class NostrRelayClient implements WebSocket.Listener {
 	private static final ObjectMapper MAPPER = new ObjectMapper();
 
 	private final String relayUrl;
-	private final HttpClient httpClient;
+	private final BiFunction<URI, WebSocket.Listener, CompletableFuture<WebSocket>> connector;
+	private final LongFunction<Executor> retryExecutor;
 	private final BiConsumer<NostrEvent, String> eventConsumer;
 	private final Runnable onConnectCallback;
 	private final Runnable onDisconnectCallback;
 
-	private WebSocket webSocket;
+	private volatile WebSocket webSocket;
+	private CompletableFuture<WebSocket> connectingFuture;
+	private CompletableFuture<Void> reconnectTask;
+	private int reconnectAttempts;
 	private final StringBuilder messageBuffer = new StringBuilder();
 	private final AtomicBoolean connected = new AtomicBoolean(false);
 	private final AtomicBoolean closing = new AtomicBoolean(false);
@@ -36,21 +43,35 @@ public class NostrRelayClient implements WebSocket.Listener {
 
 	public NostrRelayClient(String relayUrl, HttpClient httpClient, BiConsumer<NostrEvent, String> eventConsumer,
 			Runnable onConnectCallback, Runnable onDisconnectCallback) {
+		this(relayUrl, (uri, listener) -> httpClient.newWebSocketBuilder()
+				.connectTimeout(Duration.ofSeconds(10)).buildAsync(uri, listener), eventConsumer,
+				onConnectCallback, onDisconnectCallback, delay -> CompletableFuture.delayedExecutor(delay, TimeUnit.SECONDS));
+	}
+
+	NostrRelayClient(String relayUrl, BiFunction<URI, WebSocket.Listener, CompletableFuture<WebSocket>> connector,
+			BiConsumer<NostrEvent, String> eventConsumer, Runnable onConnectCallback, Runnable onDisconnectCallback,
+			LongFunction<Executor> retryExecutor) {
 		this.relayUrl = relayUrl;
-		this.httpClient = httpClient;
+		this.connector = connector;
+		this.retryExecutor = retryExecutor;
 		this.eventConsumer = eventConsumer;
 		this.onConnectCallback = onConnectCallback;
 		this.onDisconnectCallback = onDisconnectCallback;
 	}
 
-	public CompletableFuture<WebSocket> connect() {
-		closing.set(false);
+	public synchronized CompletableFuture<WebSocket> connect() {
+		if (closing.get()) return CompletableFuture.failedFuture(new IllegalStateException("Nostr relay client is closed"));
+		if (isConnected()) return CompletableFuture.completedFuture(webSocket);
+		if (connectingFuture != null && !connectingFuture.isDone()) return connectingFuture;
 		try {
 			URI uri = URI.create(relayUrl);
-			return httpClient.newWebSocketBuilder()
-					.connectTimeout(Duration.ofSeconds(10))
-					.buildAsync(uri, this)
-					.whenComplete((ws, err) -> {
+			connectingFuture = connector.apply(uri, this);
+			connectingFuture.whenComplete((ws, err) -> {
+					synchronized (this) {
+						if (closing.get()) {
+							if (ws != null) ws.abort();
+							return;
+						}
 						if (err != null) {
 							logger.log(Level.WARNING, "Failed to connect to " + relayUrl + ": " + err.getMessage());
 							connected.set(false);
@@ -58,7 +79,9 @@ public class NostrRelayClient implements WebSocket.Listener {
 						} else {
 							this.webSocket = ws;
 						}
+					}
 					});
+			return connectingFuture;
 		} catch (Exception e) {
 			logger.log(Level.WARNING, "Error initiating connection to " + relayUrl, e);
 			scheduleReconnect();
@@ -68,14 +91,21 @@ public class NostrRelayClient implements WebSocket.Listener {
 		}
 	}
 
-	private void scheduleReconnect() {
-		if (closing.get()) return;
-		CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
-			if (!closing.get() && !isConnected()) {
+	private synchronized void scheduleReconnect() {
+		if (closing.get() || isConnected() || (reconnectTask != null && !reconnectTask.isDone())) return;
+		if (reconnectAttempts >= 3) {
+			logger.warning("Stopped retrying unreachable Nostr relay " + relayUrl + "; start a new pairing to retry.");
+			return;
+		}
+		long delaySeconds = 5L << reconnectAttempts++;
+		reconnectTask = CompletableFuture.runAsync(() -> {
+			synchronized (this) {
+				reconnectTask = null;
+				if (closing.get() || isConnected()) return;
 				logger.fine("Attempting automatic reconnect to " + relayUrl + "...");
 				connect();
 			}
-		});
+		}, retryExecutor.apply(delaySeconds));
 	}
 
 	public boolean isConnected() {
@@ -144,20 +174,31 @@ public class NostrRelayClient implements WebSocket.Listener {
 		return CompletableFuture.completedFuture(null);
 	}
 
-	public void close() {
+	public synchronized void close() {
 		closing.set(true);
 		connected.set(false);
+		if (reconnectTask != null) reconnectTask.cancel(false);
+		if (connectingFuture != null) connectingFuture.cancel(true);
+		activeSubscriptions.clear();
 		if (webSocket != null) {
 			try {
-				webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "Bye");
+				webSocket.abort();
 			} catch (Exception e) {
 				// ignore
 			}
 		}
+		webSocket = null;
 	}
 
 	@Override
-	public void onOpen(WebSocket webSocket) {
+	public synchronized void onOpen(WebSocket webSocket) {
+		if (closing.get()) {
+			webSocket.abort();
+			return;
+		}
+		reconnectAttempts = 0;
+		if (reconnectTask != null) reconnectTask.cancel(false);
+		messageBuffer.setLength(0);
 		logger.info("Connected to " + relayUrl);
 		this.webSocket = webSocket;
 		this.connected.set(true);
@@ -173,6 +214,7 @@ public class NostrRelayClient implements WebSocket.Listener {
 
 	@Override
 	public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+		if (closing.get()) return null;
 		messageBuffer.append(data);
 		if (last) {
 			String fullMessage = messageBuffer.toString();
@@ -210,7 +252,8 @@ public class NostrRelayClient implements WebSocket.Listener {
 	}
 
 	@Override
-	public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+	public synchronized CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+		if (closing.get() || (this.webSocket != null && this.webSocket != webSocket)) return null;
 		logger.info("Relay closed " + relayUrl + " (status " + statusCode + "): " + reason);
 		connected.set(false);
 		if (!closing.get()) {
@@ -223,7 +266,8 @@ public class NostrRelayClient implements WebSocket.Listener {
 	}
 
 	@Override
-	public void onError(WebSocket webSocket, Throwable error) {
+	public synchronized void onError(WebSocket webSocket, Throwable error) {
+		if (closing.get() || (this.webSocket != null && this.webSocket != webSocket)) return;
 		logger.log(Level.WARNING, "WebSocket error on " + relayUrl + ": " + error.getMessage());
 		connected.set(false);
 		if (!closing.get()) {

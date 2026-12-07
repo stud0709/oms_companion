@@ -34,40 +34,65 @@ import omscompanion.openjfx.PublicKeyImport;
 import omscompanion.openjfx.NostrPairing;
 
 public class Main {
+    public static omscompanion.remote.RemoteActionService remoteActions;
 	public static Path PUBLIC_KEY_STORAGE = new File("public").toPath(), TMP = new File("tmp").toPath();
 	public static final Properties properties = new Properties();
 	private static final String PROP_DEFAULT_KEY = "default_key", PROPERTY_FILE = "omscompanion.properties";
+    private static final String PROPERTY_COMMENTS = "Nostr relay override: comma-separated wss:// URLs in nostr_relays.\n"
+            + "Example: nostr_relays=" + String.join(",", PairingInfo.DEFAULT_RELAYS) + "\n"
+            + "Restart after editing. Existing remote actions retain their enrolled relays; rearm and reenroll to change them.";
 	public static final String APP_NAME = "omsCompanion";
 	private static MenuItem filesyncMenuItem = null, passwordGeneratorMenuItem = null, importPublicKeyMenuItem = null,
 			newPrivateKeyMenuItem = null, nostrConnectMenuItem = null, nostrDisconnectMenuItem = null;
 	private static Menu nostrPairingMenu = null;
 
 	public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            System.exit(FileEncryptionCli.run(args, PUBLIC_KEY_STORAGE, System.out, System.err));
+            return;
+        }
 		Files.createDirectories(PUBLIC_KEY_STORAGE);
 		Files.createDirectories(TMP);
 
 		purge(TMP.toFile());
 
 		var pf = new File(PROPERTY_FILE);
-		if (pf.exists()) {
-			try (var fr = new FileReader(pf)) {
-				properties.load(fr);
-			}
-		}
+		loadProperties(pf);
 		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-			try (var fw = new FileWriter(pf)) {
-				properties.store(fw, null);
+			try {
+                saveProperties(pf);
 			} catch (Exception ex) {
 				ex.printStackTrace();
 			}
 		}));
 
+        try {
+            remoteActions = new omscompanion.remote.RemoteActionService(omscompanion.remote.RemoteActionService.DEFAULT_ROOT);
+            remoteActions.start();
+            Runtime.getRuntime().addShutdownHook(new Thread(remoteActions::close));
+        } catch (Exception ex) { ex.printStackTrace(); }
 		initTrayIcon();
 
 		ClipboardUtil.init();
 
 		FxMain.main(args);
 	}
+
+    /** Populate missing defaults immediately, so the configuration is discoverable while the app runs. */
+    static void loadProperties(File file) throws IOException {
+        if (file.exists()) {
+            try (var reader = new FileReader(file)) { properties.load(reader); }
+        }
+        String relays = properties.getProperty(PairingInfo.PROP_NOSTR_RELAYS);
+        if (relays == null || relays.trim().isEmpty()) {
+            properties.setProperty(PairingInfo.PROP_NOSTR_RELAYS, String.join(",", PairingInfo.DEFAULT_RELAYS));
+            saveProperties(file);
+        }
+    }
+
+    private static void saveProperties(File file) throws IOException {
+        try (var writer = new FileWriter(file)) { properties.store(writer, PROPERTY_COMMENTS); }
+    }
 
 	private static void purge(File dir) throws Exception {
 		for (var f : dir.listFiles()) {
@@ -204,6 +229,14 @@ public class Main {
 			menu.add(nostrPairingMenu);
 		}
 
+        {
+            var remote = new MenuItem("Remote execution...");
+            remote.addActionListener(e -> {
+                if (remoteActions != null) omscompanion.openjfx.RemoteActions.show(remoteActions);
+            });
+            remote.setEnabled(remoteActions != null);
+            menu.add(remote);
+        }
 		{
 			var menuItem = new MenuItem("Project Home Page");
 			menuItem.setActionCommand("home");

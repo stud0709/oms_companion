@@ -15,6 +15,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -39,10 +42,16 @@ import omscompanion.nostr.NostrEvent;
 import omscompanion.openjfx.EncryptionToolBar;
 import omscompanion.openjfx.QRFrame;
 import omscompanion.openjfx.RSAPublicKeyItem;
+import org.onemoresecret.protocol.NostrSessionExpiry;
 
 public class PairingInfo {
 	private static final Logger logger = Logger.getLogger(PairingInfo.class.getName());
 	private static final ObjectMapper MAPPER = new ObjectMapper();
+	private static final ScheduledExecutorService EXPIRY_TIMER = Executors.newSingleThreadScheduledExecutor(task -> {
+		Thread thread = new Thread(task, "oms-nostr-expiry");
+		thread.setDaemon(true);
+		return thread;
+	});
 
 	private static final String AES_GCM = "AES/GCM/NoPadding";
 	private static final int GCM_TAG_LENGTH_BITS = 128;
@@ -54,10 +63,8 @@ public class PairingInfo {
 	public static final SimpleBooleanProperty pairedProperty = new SimpleBooleanProperty(false);
 
 	public static final List<String> DEFAULT_RELAYS = List.of(
-			"wss://relay.damus.io",
-			"wss://nos.lol",
 			"wss://relay.snort.social",
-			"wss://nostr.mom"
+			"wss://relay.nostr.net"
 	);
 
 	private static final int DEFAULT_TTL_SECONDS = 120;
@@ -115,26 +122,37 @@ public class PairingInfo {
 			RANDOM.nextBytes(this.psk);
 		}
 
-		this.expiresAt = System.currentTimeMillis() + (ttlSeconds >= 86400 ? (long) ttlSeconds * 1000L : 24L * 60 * 60 * 1000L);
 		this.connectionPool = new NostrConnectionPool();
 		this.connectionPool.addEventListener(this::onNostrEvent);
 	}
 
-	private final long expiresAt;
+	private volatile long expiresAt;
+	private ScheduledFuture<?> expiryTask;
 
 	public boolean isExpired() {
-		return System.currentTimeMillis() > expiresAt;
+		return expiresAt > 0 && NostrSessionExpiry.isExpired(expiresAt, System.currentTimeMillis());
+	}
+
+	private synchronized void scheduleExpiryCheck() {
+		if (expiryTask != null) expiryTask.cancel(false);
+		long delay = Math.max(1, Math.min(60_000, expiresAt - System.currentTimeMillis()));
+		expiryTask = EXPIRY_TIMER.schedule(() -> {
+			if (!active.get()) return;
+			if (isExpired()) terminate();
+			else scheduleExpiryCheck();
+		}, delay, TimeUnit.MILLISECONDS);
 	}
 
 	public static PairingInfo getInstance() {
+		PairingInfo current;
 		synchronized (PairingInfo.class) {
-			if (instance != null && instance.isExpired()) {
-				logger.info("Pairing session expired after 24h. Disconnecting.");
-				disconnect();
-				return null;
-			}
-			return instance;
+			current = instance;
 		}
+		if (current != null && current.isExpired()) {
+			current.terminate();
+			return null;
+		}
+		return current != null && current.active.get() ? current : null;
 	}
 
 	public static void disconnect() {
@@ -143,35 +161,46 @@ public class PairingInfo {
 			current = instance;
 			instance = null;
 		}
-		Platform.runLater(() -> pairedProperty.set(false));
+		Platform.runLater(() -> {
+			synchronized (PairingInfo.class) {
+				if (instance == null) pairedProperty.set(false);
+			}
+		});
 		if (current != null) {
 			current.terminate();
 		}
 	}
 
-	public void terminate() {
-		active.set(false);
+	public synchronized void terminate() {
+		if (!active.compareAndSet(true, false)) return;
+		if (expiryTask != null) expiryTask.cancel(false);
 		paired.set(false);
-		Platform.runLater(() -> pairedProperty.set(false));
+		Platform.runLater(() -> {
+			synchronized (PairingInfo.class) {
+				if (instance == null || instance == this) pairedProperty.set(false);
+			}
+		});
 
 		// Send encrypted disconnect event to notify peer
 		try {
-			Map<String, Object> discObj = Map.of("type", "disconnect");
-			String jsonStr = MAPPER.writeValueAsString(discObj);
-			long timestamp = System.currentTimeMillis() / 1000L;
-            var json = (com.fasterxml.jackson.databind.node.ObjectNode) MAPPER.readTree(jsonStr);
-            json.put("v", 1); json.put("msg_id", UUID.randomUUID().toString());
-            String encryptedContent = Base64.getEncoder().encodeToString(org.onemoresecret.protocol.NostrTransport.encrypt(json.toString().getBytes(StandardCharsets.UTF_8), psk, topicHex, myPubKeyHex, timestamp));
-			List<List<String>> tags = List.of(
-					List.of("t", topicHex)
-			);
-			NostrEvent event = NostrEvent.create(nostrPrivateKey, 25000, tags, encryptedContent, timestamp);
-			var futures = connectionPool.broadcast(event);
-			if (!futures.isEmpty()) {
-				CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-						.orTimeout(1000, TimeUnit.MILLISECONDS)
-						.exceptionally(ex -> null)
-						.join();
+			if (!isExpired()) {
+				Map<String, Object> discObj = Map.of("type", "disconnect");
+				String jsonStr = MAPPER.writeValueAsString(discObj);
+				long timestamp = System.currentTimeMillis() / 1000L;
+	            var json = (com.fasterxml.jackson.databind.node.ObjectNode) MAPPER.readTree(jsonStr);
+	            json.put("v", 1); json.put("msg_id", UUID.randomUUID().toString());
+	            String encryptedContent = Base64.getEncoder().encodeToString(org.onemoresecret.protocol.NostrTransport.encrypt(json.toString().getBytes(StandardCharsets.UTF_8), psk, topicHex, myPubKeyHex, timestamp));
+				List<List<String>> tags = List.of(
+						List.of("t", topicHex)
+				);
+				NostrEvent event = NostrEvent.create(nostrPrivateKey, 25000, tags, encryptedContent, timestamp);
+				var futures = connectionPool.broadcast(event);
+				if (!futures.isEmpty()) {
+					CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+							.orTimeout(1000, TimeUnit.MILLISECONDS)
+							.exceptionally(ex -> null)
+							.join();
+				}
 			}
 		} catch (Exception e) {
 			logger.log(Level.FINE, "Error sending disconnect event", e);
@@ -197,7 +226,8 @@ public class PairingInfo {
 			RSAPublicKey rsaPublicKey, RsaTransformation rsaTransformation, int aesKeyLength,
 			AesTransformation aesTransformation) throws Exception {
 
-        byte[] rawPairingData = org.onemoresecret.protocol.NostrPairing.create(topicHex, psk, ttl, 86400, relays);
+        byte[] rawPairingData = org.onemoresecret.protocol.NostrPairing.create(topicHex, psk, ttl,
+                (int) (NostrSessionExpiry.DEFAULT_TTL_MS / 1000), relays);
 
 		byte[] innerPayload = EncryptedMessage.createPayload(MessageComposer.APPLICATION_NOSTR_PAIRING, rawPairingData);
 
@@ -293,6 +323,7 @@ public class PairingInfo {
 	}
 
 	private void onNostrEvent(NostrEvent event) {
+		if (isExpired()) { terminate(); return; }
 		if (event == null || !active.get() || event.kind != 25000 || !event.verify() || event.content == null || event.content.length() > 1500000) return;
 
 		// Ignore events sent by ourselves (echoed back by relays)
@@ -328,6 +359,8 @@ public class PairingInfo {
 		}
 
 		if (type == null || rootNode.path("v").asInt() != 1 || !replay.accept(rootNode.path("msg_id").asText(null), event.createdAt, System.currentTimeMillis() / 1000L)) return;
+		if (!active.get()) return;
+		if (isExpired()) { terminate(); return; }
 
 		switch (type) {
 		case "paired" -> handlePaired(rootNode);
@@ -337,14 +370,26 @@ public class PairingInfo {
 		}
 	}
 
-	private void handlePaired(JsonNode node) {
+	private synchronized void handlePaired(JsonNode node) {
+		if (!active.get()) return;
+		JsonNode deadline = node.get("expires_at");
+		if (deadline == null || !deadline.isIntegralNumber() || !deadline.canConvertToLong() ||
+				!NostrSessionExpiry.isValidAcknowledgment(deadline.longValue(), System.currentTimeMillis())) {
+			logger.warning("Pairing acknowledgment has no valid shared expiry. Update OneMoreSecret and pair again.");
+			return;
+		}
+		if (expiresAt > 0 && expiresAt != deadline.longValue()) return;
+		expiresAt = deadline.longValue();
+		scheduleExpiryCheck();
 		logger.info("Received paired confirmation from peer");
 		if (!paired.get()) {
 			paired.set(true);
 			synchronized (PairingInfo.class) {
 				instance = this;
 			}
-			Platform.runLater(() -> pairedProperty.set(true));
+			Platform.runLater(() -> {
+				if (active.get() && !isExpired()) pairedProperty.set(true);
+			});
 			logger.info("Nostr Pairing established successfully!");
 
 			// Close QR dialog if open
@@ -358,6 +403,8 @@ public class PairingInfo {
 	}
 
 	private void handleResponse(JsonNode node) {
+		if (!active.get()) return;
+		if (isExpired()) { terminate(); return; }
 		String reqId = node.hasNonNull("reply_to") ? node.path("reply_to").asText() : null;
 		if (reqId == null && node.hasNonNull("req_id")) {
 			reqId = node.path("req_id").asText();
@@ -378,6 +425,7 @@ public class PairingInfo {
 		}
 
 		if (reqId != null) {
+			if (isExpired()) { terminate(); return; }
 			CompletableFuture<byte[]> future = pendingRequests.remove(reqId);
 			if (future != null) {
 				future.complete(payload);
@@ -385,9 +433,9 @@ public class PairingInfo {
 		}
 	}
 
-	public void sendMessage(byte[] message, Consumer<byte[]> onReply) {
+	public synchronized void sendMessage(byte[] message, Consumer<byte[]> onReply) {
 		if (isExpired()) {
-			logger.info("Pairing session expired after 24h. Disconnecting.");
+			logger.info("Pairing reached its fixed 12-hour deadline. Disconnecting.");
 			disconnect();
 			if (onReply != null) onReply.accept(null);
 			return;
@@ -418,6 +466,11 @@ public class PairingInfo {
 					List.of("t", topicHex)
 			);
 			NostrEvent requestEvent = NostrEvent.create(nostrPrivateKey, 25000, tags, encryptedContent, timestamp);
+			if (isExpired()) {
+				terminate();
+				if (onReply != null) onReply.accept(null);
+				return;
+			}
 			connectionPool.broadcast(requestEvent);
 			logger.info("Sent encrypted request to Nostr relays");
 
@@ -459,7 +512,7 @@ public class PairingInfo {
 
 	public static void setPreferredRelays(List<String> relays) {
 		if (relays == null || relays.isEmpty()) {
-			Main.properties.remove(PROP_NOSTR_RELAYS);
+			Main.properties.setProperty(PROP_NOSTR_RELAYS, String.join(",", DEFAULT_RELAYS));
 		} else {
 			Main.properties.setProperty(PROP_NOSTR_RELAYS, String.join(",", relays));
 		}
@@ -474,6 +527,6 @@ public class PairingInfo {
 	}
 
 	public boolean isPaired() {
-		return paired.get();
+		return active.get() && paired.get() && !isExpired();
 	}
 }

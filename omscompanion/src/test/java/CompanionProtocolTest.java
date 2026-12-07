@@ -10,6 +10,38 @@ import org.onemoresecret.protocol.OmsProtocol;
 import omscompanion.crypto.*;
 
 public class CompanionProtocolTest {
+    @Test public void sharedPairingDeadlineExpiresAtTheSameBoundary() {
+        long now = 1_800_000_000_000L;
+        long deadline = now + org.onemoresecret.protocol.NostrSessionExpiry.DEFAULT_TTL_MS;
+        assertEquals(43_200_000L, deadline - now);
+        assertEquals(deadline, org.onemoresecret.protocol.NostrSessionExpiry.deadlineFrom(now, 86_400_000L));
+        assertEquals(now + 60_000L, org.onemoresecret.protocol.NostrSessionExpiry.deadlineFrom(now, 60_000L));
+        assertTrue(org.onemoresecret.protocol.NostrSessionExpiry.isValidAcknowledgment(deadline, now));
+        assertFalse(org.onemoresecret.protocol.NostrSessionExpiry.isExpired(deadline, deadline - 1));
+        assertTrue(org.onemoresecret.protocol.NostrSessionExpiry.isExpired(deadline, deadline));
+        assertFalse(org.onemoresecret.protocol.NostrSessionExpiry.isValidAcknowledgment(0, now));
+        assertFalse(org.onemoresecret.protocol.NostrSessionExpiry.isValidAcknowledgment(deadline, deadline));
+        assertFalse(org.onemoresecret.protocol.NostrSessionExpiry.isValidAcknowledgment(Long.MAX_VALUE, now));
+        assertFalse(org.onemoresecret.protocol.NostrSessionExpiry.isValidAcknowledgment(now + 86_400_000L, now));
+        assertThrows(IllegalArgumentException.class, () -> org.onemoresecret.protocol.NostrSessionExpiry.deadlineFrom(now, 0));
+    }
+    @Test public void companionPairingPromptRequestsTwelveHours() throws Exception {
+        var recipient = publicKey();
+        byte[] sealed = PairingInfo.createPairingPrompt("ab".repeat(32), new byte[32], 120,
+                java.util.List.of("wss://relay.example.com"), recipient, RsaTransformation.values()[2], 256, AesTransformation.values()[2]);
+        var privateKey = KeyFactory.getInstance("RSA").generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(
+                java.util.Base64.getDecoder().decode(fixtures().get("privateKey"))));
+        try (var input = new DataInputStream(new ByteArrayInputStream(sealed))) {
+            var header = OmsProtocol.readHeader(input);
+            byte[] key = OmsProtocol.rsa(Cipher.DECRYPT_MODE, privateKey, header.wrappedKey);
+            try {
+                var payload = new omscompanion.OmsDataInputStream(new ByteArrayInputStream(OmsProtocol.open(header, key, OmsProtocol.readRemaining(input, 65536))));
+                assertEquals(10, OmsProtocol.readApplication(payload));
+                var pairing = org.onemoresecret.protocol.NostrPairing.read(OmsProtocol.readRemaining(payload, 65536));
+                assertEquals(43200, pairing.sessionTtl); assertEquals(120, pairing.requestTimeout);
+            } finally { Arrays.fill(key, (byte) 0); }
+        }
+    }
     private java.util.Map<String, String> fixtures() throws IOException {
         return ProtocolTest.load(Path.of(System.getProperty("oms.fixtures")));
     }
