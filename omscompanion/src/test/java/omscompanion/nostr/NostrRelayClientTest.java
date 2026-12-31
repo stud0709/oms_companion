@@ -12,6 +12,29 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class NostrRelayClientTest {
+    @Test public void managementKindsAreOptInAndSubscriptionsSurviveReconnection() throws Exception {
+        List<String> sent=new ArrayList<>();
+        WebSocket socket=(WebSocket)Proxy.newProxyInstance(WebSocket.class.getClassLoader(),new Class<?>[]{WebSocket.class},(proxy,method,args) -> {
+            if(method.getName().equals("sendText")) { sent.add(args[0].toString()); return CompletableFuture.completedFuture(proxy); }
+            if(method.getName().equals("request") || method.getName().equals("abort")) return null;
+            if(method.getName().equals("isOutputClosed")) return false;
+            throw new AssertionError(method.getName());
+        });
+        var client=new NostrRelayClient("wss://relay.example",(uri,listener) -> CompletableFuture.completedFuture(socket),
+                (event,url) -> {},() -> {},() -> {},delay -> Runnable::run);
+        client.subscribe("pairing","pairing-topic"); client.subscribeManagement("remote","remote-topic");
+        for(int reconnect=0;reconnect<2;reconnect++) {
+            sent.clear(); client.onOpen(socket);
+            assertEquals(2,sent.size());
+            for(String req:sent) {
+                var json=new com.fasterxml.jackson.databind.ObjectMapper().readTree(req);
+                var kinds=json.get(2).path("kinds");
+                if(json.get(1).asText().equals("pairing")) { assertEquals(1,kinds.size()); assertEquals(25000,kinds.get(0).asInt()); }
+                else { assertEquals(2,kinds.size()); assertEquals(30078,kinds.get(1).asInt()); }
+            }
+        }
+        client.close();
+    }
     @Test public void cancellingHandshakePreventsLateSubscriptionsAndReopening() {
         var attempts = new AtomicInteger();
         var connected = new AtomicInteger();

@@ -98,6 +98,103 @@ public class RemoteActionServiceTest {
         service.receive(enrollment.id, event(message(UUID.randomUUID().toString())), r -> fail("Disabled action accepted"));
         assertEquals(0, runs.get());
     }
+    private NostrEvent managementEvent(String operation, String change, long revision, byte[] signer, long createdAt) throws Exception {
+        String author=Bip340.bytesToHex(Bip340.getPublicKey(signer));
+        byte[] key=RemoteManagement.key(enrollment.psk,enrollment.id);
+        var data=Map.of("v",1,"type","remote_management_command","action_id",enrollment.id,
+                "operation_id",operation,"change",change,"expected_revision",revision);
+        String content=Base64.getEncoder().encodeToString(NostrTransport.encrypt(JSON.writeValueAsBytes(data),key,enrollment.topic,author,createdAt));
+        return NostrEvent.create(signer,RemoteManagement.KIND,List.of(List.of("t",enrollment.topic),List.of("d",enrollment.topic+":command:"+operation)),content,createdAt);
+    }
+    private NostrEvent managementEvent(String operation,String change,long revision) throws Exception {
+        return managementEvent(operation,change,revision,enrollment.senderKey,System.currentTimeMillis()/1000);
+    }
+    @Test public void phoneCanDisableAndReenableWithoutExecutingAndDuplicatesAreHarmless() throws Exception {
+        String operation=UUID.randomUUID().toString();
+        NostrEvent disable=managementEvent(operation,"disable",0);
+        service.management().receive(enrollment.id,disable);
+        assertFalse(service.actions().get(0).enabled()); assertEquals(1,service.management().state(enrollment.id).revision());
+        service.management().receive(enrollment.id,disable);
+        assertEquals(1,service.management().state(enrollment.id).revision());
+        service.receive(enrollment.id,event(message(UUID.randomUUID().toString())),r -> fail("Disabled action executed"));
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"enable",1));
+        assertTrue(service.actions().get(0).enabled()); assertEquals(2,service.management().state(enrollment.id).revision());
+        service.management().receive(enrollment.id,disable); // Replay cannot undo a later change.
+        assertTrue(service.actions().get(0).enabled()); assertEquals(0,runs.get());
+    }
+    @Test public void concurrentStaleChangeCannotUndoCompanionChangeEvenAfterRestart() throws Exception {
+        var oldEnable=managementEvent(UUID.randomUUID().toString(),"enable",0);
+        service.setEnabled(enrollment.id,false);
+        service.close(); service=new RemoteActionService(root);
+        service.management().receive(enrollment.id,oldEnable);
+        assertFalse(service.actions().get(0).enabled()); assertEquals(1,service.management().state(enrollment.id).revision());
+    }
+    @Test public void phoneDeletionRetainsEncryptedTombstoneWithoutExecutableSecrets() throws Exception {
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"delete",0));
+        assertTrue(service.actions().isEmpty());
+        for(String suffix:List.of(".json",".oms",".enrollment")) assertFalse(Files.exists(root.resolve(enrollment.id+suffix)));
+        assertTrue(Files.exists(root.resolve("management").resolve(enrollment.id+".sealed")));
+        service.close(); service=new RemoteActionService(root);
+        var tombstone=service.management().state(enrollment.id);
+        assertTrue(tombstone.deleted()); assertFalse(tombstone.enabled());
+        String serialized=JSON.writeValueAsString(tombstone);
+        assertFalse(serialized.contains(armed.action().psk())); assertFalse(serialized.contains(armed.action().receiverKey()));
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"enable",1));
+        assertTrue(service.actions().isEmpty()); assertEquals(1,service.management().state(enrollment.id).revision());
+    }
+    @Test public void offlineManagementAcceptsDelayedDeliveryButNotExpiredCommandsOrAnotherSigner() throws Exception {
+        long now=System.currentTimeMillis()/1000;
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"disable",0,Bip340.generatePrivateKey(),now));
+        assertEquals(0,service.management().state(enrollment.id).revision());
+        var bad=managementEvent(UUID.randomUUID().toString(),"disable",0); bad.sig="0".repeat(128);
+        service.management().receive(enrollment.id,bad);
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"disable",0,enrollment.senderKey,now-RemoteManagement.RETENTION_SECONDS-1));
+        assertEquals(0,service.management().state(enrollment.id).revision());
+        service.management().receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"disable",0,enrollment.senderKey,now-86400));
+        assertFalse(service.actions().get(0).enabled()); assertEquals(1,service.management().state(enrollment.id).revision());
+    }
+    @Test public void companionStateIsSignedAndEncryptedAndViewOnlyReceiptsCannotChangeIt() throws Exception {
+        List<NostrEvent> published=new ArrayList<>();
+        RemoteActionManagement manager=new RemoteActionManagement(root,(id,event) -> published.add(event),state -> {});
+        manager.register(armed.action()); manager.change(enrollment.id,"disable");
+        NostrEvent state=published.get(published.size()-1); assertTrue(state.verify()); assertEquals(RemoteManagement.KIND,state.kind);
+        assertEquals(enrollment.receiver,state.pubkey);
+        byte[] key=RemoteManagement.key(enrollment.psk,enrollment.id);
+        var decoded=JSON.readTree(RemoteManagement.decrypt(Base64.getDecoder().decode(state.content),key,enrollment.topic,state.pubkey,state.createdAt,state.createdAt));
+        assertEquals(1,decoded.path("revision").asLong()); assertFalse(decoded.path("enabled").asBoolean());
+        byte[] viewer=Bip340.generatePrivateKey();
+        manager.receive(enrollment.id,managementEvent(UUID.randomUUID().toString(),"enable",1,viewer,state.createdAt));
+        assertFalse(manager.state(enrollment.id).enabled());
+        var receipt=Map.of("v",1,"type","remote_management_seen","action_id",enrollment.id,"revision",1);
+        String author=Bip340.bytesToHex(Bip340.getPublicKey(viewer));
+        String content=Base64.getEncoder().encodeToString(NostrTransport.encrypt(JSON.writeValueAsBytes(receipt),key,enrollment.topic,author,state.createdAt));
+        manager.receive(enrollment.id,NostrEvent.create(viewer,RemoteManagement.KIND,List.of(List.of("t",enrollment.topic),List.of("d",enrollment.topic+":receipt")),content,state.createdAt));
+        assertEquals(1,manager.state(enrollment.id).seenRevision()); assertFalse(manager.state(enrollment.id).enabled());
+    }
+    @Test public void journalWinsAfterCrashBeforeActionFileMaterialization() throws Exception {
+        RemoteActionManagement manager=new RemoteActionManagement(root,(id,event) -> {},state -> { throw new IOException("Simulated crash"); });
+        manager.register(armed.action());
+        assertThrows(IOException.class,() -> manager.change(enrollment.id,"delete"));
+        assertTrue(Files.exists(root.resolve(enrollment.id+".json")));
+        service.close(); service=new RemoteActionService(root);
+        assertTrue(service.actions().isEmpty()); assertTrue(service.management().state(enrollment.id).deleted());
+        assertFalse(Files.exists(root.resolve(enrollment.id+".json")));
+    }
+    @Test public void independentNodeManagementFixtureMatchesWithoutWeakeningExecutionTransport() throws Exception {
+        var f=JSON.readTree(Files.readAllBytes(Path.of(System.getProperty("oms.fixtures")).resolveSibling("remote-management-v1.json")));
+        byte[] psk=Base64.getDecoder().decode(f.path("psk").asText());
+        byte[] key=RemoteManagement.key(psk,f.path("action").asText());
+        assertEquals(f.path("key").asText(),HexFormat.of().formatHex(key));
+        assertFalse(Arrays.equals(psk,key));
+        assertFalse(Arrays.equals(key,RemoteManagement.key(psk,UUID.randomUUID().toString())));
+        byte[] encrypted=Base64.getDecoder().decode(f.path("encrypted").asText());
+        String topic=f.path("topic").asText(), author=f.path("author").asText(); long created=f.path("created_at").asLong();
+        assertEquals(f.path("plain").asText(),new String(RemoteManagement.decrypt(encrypted,key,topic,author,created,created+86400),java.nio.charset.StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class,() -> NostrTransport.decrypt(encrypted,key,topic,author,created,created+86400));
+        assertThrows(IllegalArgumentException.class,() -> RemoteManagement.decrypt(encrypted,key,topic,author,created,created+RemoteManagement.RETENTION_SECONDS+1));
+        assertThrows(IllegalArgumentException.class,() -> RemoteManagement.decrypt(encrypted,key,"3".repeat(64),author,created,created));
+        assertThrows(IllegalArgumentException.class,() -> RemoteManagement.decrypt(encrypted,psk,topic,author,created,created));
+    }
     @Test public void crashClaimIsUncertainAndNotRetried() throws Exception {
         String execution = UUID.randomUUID().toString();
         Files.writeString(root.resolve("ledger").resolve(execution + ".json"), "{\"status\":\"uncertain\"}");

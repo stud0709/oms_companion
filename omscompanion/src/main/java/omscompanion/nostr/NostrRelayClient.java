@@ -40,6 +40,7 @@ public class NostrRelayClient implements WebSocket.Listener {
 	private final AtomicBoolean connected = new AtomicBoolean(false);
 	private final AtomicBoolean closing = new AtomicBoolean(false);
 	private final Map<String, String> activeSubscriptions = new ConcurrentHashMap<>();
+    private final java.util.Set<String> managementSubscriptions = ConcurrentHashMap.newKeySet();
 
 	public NostrRelayClient(String relayUrl, HttpClient httpClient, BiConsumer<NostrEvent, String> eventConsumer,
 			Runnable onConnectCallback, Runnable onDisconnectCallback) {
@@ -116,7 +117,10 @@ public class NostrRelayClient implements WebSocket.Listener {
 		return relayUrl;
 	}
 
-	public void subscribe(String subId, String topic) {
+	public void subscribeManagement(String subId, String topic) {
+        managementSubscriptions.add(subId); subscribe(subId, topic);
+    }
+    public void subscribe(String subId, String topic) {
 		activeSubscriptions.put(subId, topic);
 		if (isConnected()) {
 			sendSubscription(subId, topic);
@@ -130,7 +134,7 @@ public class NostrRelayClient implements WebSocket.Listener {
 					"REQ",
 					subId,
 					Map.of(
-							"kinds", List.of(25000),
+							"kinds", managementSubscriptions.contains(subId) ? List.of(25000, org.onemoresecret.protocol.RemoteManagement.KIND) : List.of(25000),
 							"#t", List.of(topic)
 					)
 			);
@@ -144,6 +148,7 @@ public class NostrRelayClient implements WebSocket.Listener {
 
 	public void unsubscribe(String subId) {
 		activeSubscriptions.remove(subId);
+        managementSubscriptions.remove(subId);
 		if (isConnected()) {
 			try {
 				List<Object> close = List.of("CLOSE", subId);
@@ -180,6 +185,7 @@ public class NostrRelayClient implements WebSocket.Listener {
 		if (reconnectTask != null) reconnectTask.cancel(false);
 		if (connectingFuture != null) connectingFuture.cancel(true);
 		activeSubscriptions.clear();
+        managementSubscriptions.clear();
 		if (webSocket != null) {
 			try {
 				webSocket.abort();

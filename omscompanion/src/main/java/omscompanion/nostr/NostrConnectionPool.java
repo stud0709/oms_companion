@@ -30,11 +30,13 @@ public class NostrConnectionPool {
 	private final List<Consumer<NostrEvent>> eventListeners = new CopyOnWriteArrayList<>();
 	private final AtomicBoolean closed = new AtomicBoolean(false);
 	private String activeTopic;
+    private final boolean management;
 	private String subscriptionId = "oms_sub";
 
-	public NostrConnectionPool() {
-		this.httpClient = HttpClient.newBuilder().build();
-	}
+	public NostrConnectionPool() { this(false); }
+    public NostrConnectionPool(boolean management) {
+        this.management=management; this.httpClient=HttpClient.newBuilder().build();
+    }
 
 	public synchronized void connect(List<String> relayUrls) {
 		close();
@@ -69,7 +71,7 @@ public class NostrConnectionPool {
 	public synchronized void subscribe(String topic) {
 		this.activeTopic = topic;
 		for (NostrRelayClient client : relayClients) {
-			client.subscribe(subscriptionId, topic);
+			if(management) client.subscribeManagement(subscriptionId, topic); else client.subscribe(subscriptionId, topic);
 		}
 	}
 

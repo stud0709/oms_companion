@@ -41,6 +41,7 @@ public final class RemoteActionService implements AutoCloseable {
         @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) { return size() > 256; }
     });
     private final Runner runner;
+    private final RemoteActionManagement management;
     private final BlossomUploader attachmentUploader = new BlossomUploader();
     private FileChannel lockChannel;
     private FileLock lock;
@@ -61,6 +62,15 @@ public final class RemoteActionService implements AutoCloseable {
                 actions.put(a.id, a);
             }
         } catch (Exception ex) { close(); throw ex; }
+        try {
+            management = new RemoteActionManagement(this.root, (id,event) -> {
+                NostrConnectionPool pool=pools.get(id);
+                if(pool==null || pool.getConnectedCount()==0) throw new IllegalStateException("No relay connection");
+                pool.broadcast(event);
+            }, this::applyManagement);
+            for(Action a:List.copyOf(actions.values())) management.register(a);
+            for(var state:management.states()) applyManagement(state);
+        } catch(Exception ex) { close(); throw ex; }
     }
     public static void privateDirectory(Path path) throws IOException {
         if (Files.isSymbolicLink(path)) throw new IOException("Remote-action directories must not be symbolic links");
@@ -142,67 +152,82 @@ public final class RemoteActionService implements AutoCloseable {
             atomicWrite(root.resolve(id + ".oms"), encrypted);
             atomicWrite(root.resolve(id + ".enrollment"), enrollment);
             atomicWrite(root.resolve(id + ".json"), JSON.writeValueAsBytes(a));
-            actions.put(id, a); if (started) listen(a);
+            actions.put(id, a); management.register(a); if (started) listen(management.state(id));
             return new Armed(a, enrollment);
         } finally { Arrays.fill(scriptKey, (byte) 0); Arrays.fill(psk, (byte) 0); Arrays.fill(senderKey, (byte) 0); }
     }
     private volatile boolean started;
     public synchronized void start() {
         if (started) return; started = true;
-        actions.values().stream().filter(Action::enabled).forEach(this::listen);
+        management.states().forEach(this::listen);
         supervisor.scheduleWithFixedDelay(() -> {
-            for (Action a : actions.values()) if (a.enabled) {
-                NostrConnectionPool p = pools.get(a.id);
-                if (p != null && p.getConnectedCount() == 0) { p.connect(a.relays); p.subscribe(a.topic); }
-            }
-        }, 60, 60, TimeUnit.SECONDS);
-    }
-    private void listen(Action a) {
-        NostrConnectionPool pool = new NostrConnectionPool();
-        pool.addEventListener(event -> {
             try {
-                if (event == null || event.kind != 25000 || !a.sender.equals(event.pubkey) || !a.topic.equals(event.getTagValue("t"))
-                        || event.content == null || event.content.length() > 16384 || !event.verify()) return;
-                byte[] plain = NostrTransport.decrypt(bytes(event.content), bytes(a.psk), a.topic, event.pubkey,
-                        event.createdAt, System.currentTimeMillis() / 1000);
-                byte[] replyKey = bytes(JSON.readTree(plain).path("reply_key").asText());
-                if (replyKey.length == 32) receive(a.id, event, json -> publish(a, json, replyKey));
-            } catch (Exception ignored) {}
+                for(var state:management.states()) {
+                    NostrConnectionPool p=pools.get(state.id());
+                    if(p!=null && p.getConnectedCount()==0) { p.connect(state.relays()); p.subscribe(state.topic()); }
+                }
+                management.announceAll();
+            } catch(Exception ignored) {}
+        }, 5, 60, TimeUnit.SECONDS);
+    }
+    private void listen(RemoteActionManagement.State state) {
+        NostrConnectionPool pool=new NostrConnectionPool(true);
+        pool.addEventListener(event -> {
+            if(event!=null && event.kind==RemoteManagement.KIND) { management.receive(state.id(),event); return; }
+            Action a=actions.get(state.id());
+            if(a==null) return;
+            try {
+                if(event==null || event.kind!=25000 || !a.sender.equals(event.pubkey) || !a.topic.equals(event.getTagValue("t"))
+                        || event.content==null || event.content.length()>16384 || !event.verify()) return;
+                byte[] plain=NostrTransport.decrypt(bytes(event.content),bytes(a.psk),a.topic,event.pubkey,event.createdAt,System.currentTimeMillis()/1000);
+                byte[] replyKey=bytes(JSON.readTree(plain).path("reply_key").asText());
+                if(replyKey.length==32) receive(a.id,event,json -> publish(a,json,replyKey));
+            } catch(Exception ignored) {}
         });
-        pools.put(a.id, pool); pool.connect(a.relays); pool.subscribe(a.topic);
+        pools.put(state.id(),pool); pool.connect(state.relays()); pool.subscribe(state.topic());
+    }
+    public RemoteActionManagement management() { return management; }
+    private void applyManagement(RemoteActionManagement.State state) throws IOException {
+        Action a=actions.get(state.id());
+        if(state.deleted()) {
+            actions.remove(state.id());
+            for(String extension:List.of(".json",".oms",".enrollment")) Files.deleteIfExists(root.resolve(state.id()+extension));
+        } else if(a!=null && a.enabled!=state.enabled()) {
+            Action replacement=new Action(a.id,a.name,a.machine,a.topic,a.relays,a.psk,a.sender,a.nostrKey,a.receiverKey,
+                    a.digest,a.interpreter,a.arguments,a.cwd,a.timeout,a.suffix,state.enabled(),a.recordPublicKey,a.uploadServer,a.outputLimit);
+            atomicWrite(root.resolve(a.id+".json"),JSON.writeValueAsBytes(replacement)); actions.put(a.id,replacement);
+        }
     }
     public List<Action> actions() { return actions.values().stream().sorted(Comparator.comparing(Action::name)).toList(); }
     public byte[] enrollment(String id) throws IOException { requireAction(id); return Files.readAllBytes(root.resolve(id + ".enrollment")); }
     private Action requireAction(String id) throws IOException {
         Action a = actions.get(id); if (a == null) throw new IOException("Unknown action"); return a;
     }
-    public synchronized void setEnabled(String id, boolean enabled) throws IOException {
-        Action a = requireAction(id);
-        Action replacement = new Action(a.id, a.name, a.machine, a.topic, a.relays, a.psk, a.sender, a.nostrKey, a.receiverKey,
-                a.digest, a.interpreter, a.arguments, a.cwd, a.timeout, a.suffix, enabled, a.recordPublicKey,a.uploadServer,a.outputLimit);
-        atomicWrite(root.resolve(id + ".json"), JSON.writeValueAsBytes(replacement)); actions.put(id, replacement);
-        NostrConnectionPool old = pools.remove(id); if (old != null) old.close();
-        if (enabled && started) listen(replacement);
+    public void setEnabled(String id, boolean enabled) throws IOException {
+        requireAction(id); management.change(id,enabled?"enable":"disable");
     }
     /** Applies only to future executions; existing records retain their original protection. */
-    public synchronized void setRecordPublicKey(String id, RSAPublicKey publicKey) throws IOException {
-        Action a = requireAction(id);
-        String encoded = publicKey == null ? null : b64(publicKey.getEncoded());
-        recordKey(encoded);
-        Action replacement = new Action(a.id, a.name, a.machine, a.topic, a.relays, a.psk, a.sender, a.nostrKey, a.receiverKey,
-                a.digest, a.interpreter, a.arguments, a.cwd, a.timeout, a.suffix, a.enabled, encoded,a.uploadServer,a.outputLimit);
-        atomicWrite(root.resolve(id + ".json"), JSON.writeValueAsBytes(replacement)); actions.put(id, replacement);
+    public void setRecordPublicKey(String id, RSAPublicKey publicKey) throws IOException {
+        synchronized(management) {
+            Action a = requireAction(id);
+            String encoded = publicKey == null ? null : b64(publicKey.getEncoded());
+            recordKey(encoded);
+            Action replacement = new Action(a.id, a.name, a.machine, a.topic, a.relays, a.psk, a.sender, a.nostrKey, a.receiverKey,
+                    a.digest, a.interpreter, a.arguments, a.cwd, a.timeout, a.suffix, a.enabled, encoded,a.uploadServer,a.outputLimit);
+            atomicWrite(root.resolve(id + ".json"), JSON.writeValueAsBytes(replacement)); actions.put(id, replacement);
+        }
     }
-    public synchronized void setOutputPolicy(String id, String server, int limit) throws IOException {
-        if(limit<1 || limit>8192) throw new IOException("Output limit must be between 1 and 8192 bytes");
-        Action a=requireAction(id);
-        Action replacement=new Action(a.id,a.name,a.machine,a.topic,a.relays,a.psk,a.sender,a.nostrKey,a.receiverKey,
-                a.digest,a.interpreter,a.arguments,a.cwd,a.timeout,a.suffix,a.enabled,a.recordPublicKey,BlossomUploader.server(server),limit);
-        atomicWrite(root.resolve(id+".json"),JSON.writeValueAsBytes(replacement)); actions.put(id,replacement);
+    public void setOutputPolicy(String id, String server, int limit) throws IOException {
+        synchronized(management) {
+            if(limit<1 || limit>8192) throw new IOException("Output limit must be between 1 and 8192 bytes");
+            Action a=requireAction(id);
+            Action replacement=new Action(a.id,a.name,a.machine,a.topic,a.relays,a.psk,a.sender,a.nostrKey,a.receiverKey,
+                    a.digest,a.interpreter,a.arguments,a.cwd,a.timeout,a.suffix,a.enabled,a.recordPublicKey,BlossomUploader.server(server),limit);
+            atomicWrite(root.resolve(id+".json"),JSON.writeValueAsBytes(replacement)); actions.put(id,replacement);
+        }
     }
-    public synchronized void delete(String id) throws IOException {
-        setEnabled(id, false); actions.remove(id);
-        for (String extension : List.of(".json", ".oms", ".enrollment")) Files.deleteIfExists(root.resolve(id + extension));
+    public void delete(String id) throws IOException {
+        requireAction(id); management.change(id,"delete");
     }
     private void publish(Action a, Map<String, Object> payload, byte[] replyKey) {
         try {
@@ -216,7 +241,7 @@ public final class RemoteActionService implements AutoCloseable {
     }
     public void receive(String actionId, NostrEvent event, Consumer<Map<String, Object>> reply) {
         Action a = actions.get(actionId);
-        if (a == null || !a.enabled || event == null || event.kind != 25000 || !a.sender.equals(event.pubkey)
+        if (a == null || !a.enabled || management.state(actionId).deleted() || !management.state(actionId).enabled() || event == null || event.kind != 25000 || !a.sender.equals(event.pubkey)
                 || !a.topic.equals(event.getTagValue("t")) || event.content.length() > 16384 || !event.verify()) return;
         byte[] script = null;
         try {
@@ -244,44 +269,48 @@ public final class RemoteActionService implements AutoCloseable {
                 OmsProtocol.decryptFile(OmsProtocol.readHeader(input), key, input, plain, null, null);
             } finally { Arrays.fill(key, (byte) 0); }
             script = plain.toByteArray();
-            if (running.putIfAbsent(a.id, execution) != null) { reply.accept(result(a.id, execution, "busy")); return; }
-            if (!slots.tryAcquire()) { running.remove(a.id); reply.accept(result(a.id, execution, "busy")); return; }
-            try {
-                // CREATE_NEW + force is the durable, cross-thread claim. A restart never retries a claimed execution.
-                byte[] record = recordBytes(a, execution, "uncertain");
-                try (FileChannel channel = FileChannel.open(ledger, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                    ByteBuffer buffer = ByteBuffer.wrap(record); while (buffer.hasRemaining()) channel.write(buffer); channel.force(true);
-                }
-                forceDirectory(ledger.getParent());
-            } catch (Exception ex) {
-                running.remove(a.id); slots.release();
-                if (ex instanceof FileAlreadyExistsException) { reply.accept(result(a.id, execution, readStatus(ledger, execution))); return; }
-                throw ex;
-            }
-            byte[] snapshot = script; script = null;
-            reply.accept(result(a.id, execution, "accepted"));
-            workers.submit(() -> {
+            synchronized(management) {
+                var current=management.state(a.id);
+                if(current==null || current.deleted() || !current.enabled()) return;
+                if (running.putIfAbsent(a.id, execution) != null) { reply.accept(result(a.id, execution, "busy")); return; }
+                if (!slots.tryAcquire()) { running.remove(a.id); reply.accept(result(a.id, execution, "busy")); return; }
                 try {
-                    ExecutionOutput.Result output;
-                    try { output=runner==null ? runProcess(a,snapshot,execution) : ExecutionOutput.Result.statusOnly(runner.run(a,snapshot)); }
-                    catch (Exception ex) { output=ExecutionOutput.Result.statusOnly("failed"); }
-                    var payload=fitResult(output.payload(a.id,execution));
-                    boolean saved=false;
-                    try { atomicWrite(ledger,recordBytes(a,payload)); saved=true; }
-                    catch (Exception ex) { payload.put("status","uncertain"); }
-                    if(saved) {
-                        List<String> errors=output.deleteSources();
-                        if(!errors.isEmpty()) {
-                            var allErrors=new ArrayList<>(output.attachmentErrors()); allErrors.addAll(errors); payload.put("attachment_errors",allErrors);
-                            fitResult(payload);
-                            try { atomicWrite(ledger,recordBytes(a,payload)); } catch(Exception ex) { payload.put("status","uncertain"); }
-                        }
+                    // CREATE_NEW + force is the durable, cross-thread claim. A restart never retries a claimed execution.
+                    byte[] record = recordBytes(a, execution, "uncertain");
+                    try (FileChannel channel = FileChannel.open(ledger, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                        ByteBuffer buffer = ByteBuffer.wrap(record); while (buffer.hasRemaining()) channel.write(buffer); channel.force(true);
                     }
-                    if(a.recordPublicKey!=null) protectedStatuses.put(execution,payload.get("status").toString());
-                    running.remove(a.id,execution);
-                    reply.accept(payload);
-                } finally { Arrays.fill(snapshot,(byte)0); running.remove(a.id,execution); slots.release(); }
-            });
+                    forceDirectory(ledger.getParent());
+                } catch (Exception ex) {
+                    running.remove(a.id); slots.release();
+                    if (ex instanceof FileAlreadyExistsException) { reply.accept(result(a.id, execution, readStatus(ledger, execution))); return; }
+                    throw ex;
+                }
+                byte[] snapshot = script; script = null;
+                reply.accept(result(a.id, execution, "accepted"));
+                workers.submit(() -> {
+                    try {
+                        ExecutionOutput.Result output;
+                        try { output=runner==null ? runProcess(a,snapshot,execution) : ExecutionOutput.Result.statusOnly(runner.run(a,snapshot)); }
+                        catch (Exception ex) { output=ExecutionOutput.Result.statusOnly("failed"); }
+                        var payload=fitResult(output.payload(a.id,execution));
+                        boolean saved=false;
+                        try { atomicWrite(ledger,recordBytes(a,payload)); saved=true; }
+                        catch (Exception ex) { payload.put("status","uncertain"); }
+                        if(saved) {
+                            List<String> errors=output.deleteSources();
+                            if(!errors.isEmpty()) {
+                                var allErrors=new ArrayList<>(output.attachmentErrors()); allErrors.addAll(errors); payload.put("attachment_errors",allErrors);
+                                fitResult(payload);
+                                try { atomicWrite(ledger,recordBytes(a,payload)); } catch(Exception ex) { payload.put("status","uncertain"); }
+                            }
+                        }
+                        if(a.recordPublicKey!=null) protectedStatuses.put(execution,payload.get("status").toString());
+                        running.remove(a.id,execution);
+                        reply.accept(payload);
+                    } finally { Arrays.fill(snapshot,(byte)0); running.remove(a.id,execution); slots.release(); }
+                });
+            }
         } catch (Exception ignored) { /* Invalid input fails closed, without execution or secret-bearing logs. */ }
         finally { if (script != null) Arrays.fill(script, (byte) 0); }
     }
@@ -346,7 +375,7 @@ public final class RemoteActionService implements AutoCloseable {
             Files.deleteIfExists(staged);
         }
     }
-    private static void atomicWrite(Path target, byte[] bytes) throws IOException {
+    static void atomicWrite(Path target, byte[] bytes) throws IOException {
         Path temp = Files.createTempFile(target.getParent(), ".remote-", ".part");
         try {
             try (FileChannel out = FileChannel.open(temp, StandardOpenOption.WRITE)) {
